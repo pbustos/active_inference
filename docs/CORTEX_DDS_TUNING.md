@@ -17,7 +17,7 @@ Paths are relative to `robocomp/cortex` unless stated.
 - Each graph delta crosses 3–4 threads: writer → `dds.asyn` → SHM port → reader `dds.shm` → Qt main thread.
 - **Shared memory is only about 25 % cheaper than loopback UDP**, because the RTPS layers above the transport are the same.
 - **The graph plane cannot use zero copy.** Its CRDT types are variable-size. **The media plane is built for zero copy**
-  but has it off by default (§5).
+  but has it off by default, for a reason that is now out of date (§5).
 - **Two cheap tunings** are in §3, plus one **hang to investigate** (§4).
 
 ## 1. Method
@@ -80,7 +80,15 @@ fallback capped at 65,500 (`core/rtps/dsrparticipant.cpp:206`). So a bigger segm
 
 Repeat runs (4 per variant, no perf, median and range):
 
-*(Repeat-run table pending: the runs were still in progress at first commit.)*
+| variant | CPU per agent | p50 | p90 | p99 |
+|---|---|---|---|---|
+| default (512 KiB, fragmented) | 41 % [36–42] | 246 µs [220–276] | 394 µs [313–1253] | 1.3 ms [0.47–42] |
+| 8 MiB segment (fragmented) | 41 % [25–42] | 261 µs [223–314] | 699 µs [308–12265] | 3.4 ms [0.56–25] |
+| 8 MiB + 1 MiB SHM max message + SHM-only | **38 % [34–39]** | **226 µs [214–235]** | **315 µs [302–361]** | **0.72 ms [0.47–1.9]** |
+
+Removing fragmentation saves a few points of CPU, but its main benefit is the **tail**: both fragmented variants
+had runs with p99 of tens of ms, while the unfragmented one stayed under 2 ms in every run. One `8 MiB segment` run
+is the hang in §4, so that row's statistics cover 3 agents in that run.
 
 With 64 KB payloads CORTEX's own copies matter more than the transport: `std::variant` attribute copies are ~11 %
 of samples, and `Attribute::deserialize_impl` is ~4 %.
@@ -132,20 +140,31 @@ returns OK with `valid_data=false` for these. Real deployments with large attrib
   `zero_copy_possible()` (`media_transport.cpp:58`) warns loudly if a type stops being plain. Participants are
   SHM-only with a 32 MiB segment, so there is no fragmentation.
 - **Data-sharing is OFF by default** (`PublisherConfig::data_sharing = false`, `Media.data_sharing` default false).
-  The reason (`media_transport.h:51`): the segment is remapped on participant discovery, and agent churn caused
-  consumers holding a mapped frame to crash. With it off, each frame is serialised into the SHM segment and copied
-  out, costing about 2.7 MB of extra memcpy per frame.
-- Enabled (`data_sharing = true`) in `config_shadow.toml`, `config_shadow_real.toml`, `config_p3bot.toml`. Off in
-  `config_kinova.toml` and any config without the key. `MEDIA_NO_DATASHARING` forces it off.
+  With it off, each frame is serialised into the SHM segment and copied out, about 2.7 MB of extra memcpy per frame.
+- **The comment justifying that default (`media_transport.h:51`) is deprecated.** It says data-sharing segments
+  are remapped on participant discovery, so agents joining and leaving made consumers crash ("random SEGVs in
+  cv::Mat/onnx/paint"). The history does not support it:
+  - It was added on 2026-06-20 in `0e8dfd4f` ("fixed the EIgen Aligment problem and now it seems stable"). The same
+    commit fixed Eigen alignment, which is a classic cause of exactly those random SEGVs.
+  - Data-sharing was never actually active before 2026-10-10. Fast-DDS silently disables it for keyed types, and
+    every media IDL was keyed on `stream_id` until `48543c5` removed the keys. The June crashes cannot have come
+    from data-sharing.
+  - Since `359eadb` (2026-10-09), readers copy only the newest valid frame out of the loan and drop torn copies
+    (`is_sample_valid()`), so a consumer never holds a mapped frame across a callback.
+
+  Action: re-measure with data-sharing ON under normal agent churn. If it stays stable, make it the default, keep
+  `MEDIA_NO_DATASHARING` as the escape hatch, and replace the comment.
+- Today it is enabled (`data_sharing = true`) in `config_shadow.toml`, `config_shadow_real.toml`, `config_p3bot.toml`.
+  It is off in `config_kinova.toml` and in any config without the key.
 - Even with data-sharing on, the reader makes one deliberate copy of the valid prefix (`drain_newest()`), so a slow
   callback cannot pin writer slots, and overwritten samples are dropped.
-- **Implication:** if CORTEX ever moves off Fast-DDS, start with the media plane. A library whose loaned memory
-  survives participant churn (iceoryx2-class) would allow zero copy on by default. The graph plane's costs are
-  mostly wake-ups, the Qt hop and the CRDT join, which a transport swap would not remove.
+- **Implication:** the media plane may already get zero copy by default with Fast-DDS, once the churn concern is
+  re-checked. That removes the main argument for moving it to another library. The graph plane's costs are mostly
+  wake-ups, the Qt hop and the CRDT join, which a transport swap would not remove either.
 
 ## 6. Caveats
 
-- Shared 4-vCPU VM: absolute latencies are noisier than on robot hardware, and single runs at 64 KB vary by 2–3× in p99.
+- Shared 4-vCPU VM: absolute latencies are noisier than on robot hardware, and p99 at 64 KB varies by up to 2 orders of magnitude between fragmented runs (§2.3).
 - The 100 Hz profile has only ~800 agent samples, so read its buckets as ±3 points.
 - The driver's callback calls `get_node` on every signal (~2–3 % of CPU, more at 64 KB).
 - The bucket rules are regexes on symbol names. Libc and kernel time is charged to the first owning caller.
